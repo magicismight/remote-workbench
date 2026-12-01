@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+"""Create or reuse a Linux development environment and pair it with native T3 on this Mac."""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import plistlib
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from pathlib import Path
+from urllib.parse import urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+from uuid import UUID
+
+CONFIG = Path.home() / ".config/remote-agent"
+STATE = Path.home() / "Library/Application Support/remote-agent/connections"
+MODES = {"read-only", "approval-required", "auto-accept-edits", "auto", "full-access"}
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def checked_origin(raw):
+    url = urlsplit(raw)
+    if (
+        not url.hostname
+        or url.username is not None
+        or url.password is not None
+        or url.path not in ("", "/")
+        or url.query
+        or url.fragment
+        or not (
+            url.scheme == "https"
+            or (
+                url.scheme == "http"
+                and url.hostname in ("127.0.0.1", "localhost", "::1")
+            )
+        )
+    ):
+        raise ValueError("Expected a trusted HTTPS origin or a loopback tunnel")
+    return raw.rstrip("/")
+
+
+def execute(args):
+    return subprocess.run(args, capture_output=True, text=True, check=False)
+
+
+def output(args):
+    result = execute(args)
+    if result.returncode:
+        # Provisioning and pairing commands may handle credentials. Keep their output private.
+        raise ValueError(f"{Path(args[0]).name} exited with status {result.returncode}")
+    return result.stdout
+
+
+def external_command(provider, name):
+    args = provider[name]
+    if (
+        not isinstance(args, list)
+        or not args
+        or not all(isinstance(a, str) and a for a in args)
+        or not Path(args[0]).is_absolute()
+    ):
+        raise ValueError(
+            f"{name} must be an argument array starting with an absolute executable path"
+        )
+    return args
+
+
+def wait_for(inspect, timeout=90):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return inspect()
+        except (OSError, ValueError) as error:
+            if time.monotonic() >= deadline:
+                raise ValueError(f"T3 did not become ready: {error}") from error
+            time.sleep(1)
+
+
+def docker_provider(config, name):
+    docker = ["docker", "--context", config["context"]]
+    resource = "remote-agent-" + name
+    image = config["image"]
+    publish = config["publish"]
+    spec = hashlib.sha256(json.dumps([image, publish]).encode()).hexdigest()
+
+    def ensure():
+        info = execute([*docker, "container", "inspect", resource])
+        if info.returncode:
+            # Distinguish a missing container from an inaccessible context.
+            existing = output(
+                [
+                    *docker,
+                    "container",
+                    "ls",
+                    "-a",
+                    "--filter",
+                    "name=^/" + resource + "$",
+                    "--format",
+                    "{{.Names}}",
+                ]
+            ).strip()
+            if existing:
+                raise ValueError("Cannot inspect existing container")
+            output(
+                [
+                    *docker,
+                    "create",
+                    "--name",
+                    resource,
+                    "--label",
+                    "remote-agent.spec=" + spec,
+                    "--publish",
+                    publish,
+                    "--mount",
+                    "type=volume,src=" + resource + "-home,dst=/home/node",
+                    "--mount",
+                    "type=volume,src=" + resource + "-work,dst=/workspace",
+                    image,
+                ]
+            )
+        else:
+            saved = json.loads(info.stdout)[0]
+            if (saved["Config"]["Labels"] or {}).get("remote-agent.spec") != spec:
+                raise ValueError("Existing container does not match this profile")
+        output([*docker, "start", resource])
+        js = "fetch('http://127.0.0.1:3773/.well-known/t3/environment').then(r=>r.json()).then(x=>console.log(x.environmentId)).catch(()=>process.exit(1))"
+        return wait_for(
+            lambda: str(
+                UUID(output([*docker, "exec", resource, "node", "-e", js]).strip())
+            )
+        )
+
+    def pair():
+        return json.loads(
+            output(
+                [
+                    *docker,
+                    "exec",
+                    resource,
+                    "t3",
+                    "auth",
+                    "pairing",
+                    "create",
+                    "--ttl",
+                    "2m",
+                    "--json",
+                ]
+            )
+        )["credential"]
+
+    return ensure, pair
+
+
+def native_links(location):
+    return json.loads(output(["t3", "environment", "list", *location, "--json"]))
+
+
+def open_desktop_pairing(name, origin, credential):
+    if not isinstance(credential, str) or not credential.strip():
+        raise ValueError("Provider returned no desktop pairing credential")
+    pairing_url = origin + "/#" + urlencode({"token": credential.strip()})
+    app_url = "t3code://pair?" + urlencode({"pairingUrl": pairing_url})
+    # Finder passes the link to the registered T3 app. Only the filename appears in argv.
+    destination = STATE / (name + ".inetloc")
+    with tempfile.NamedTemporaryFile(dir=STATE, delete=False) as f:
+        plistlib.dump({"URL": app_url}, f)
+    os.replace(f.name, destination)
+    output(["/usr/bin/open", str(destination)])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["up", "status"])
+    parser.add_argument("profile")
+    parser.add_argument(
+        "--desktop", action="store_true", help="open the T3 desktop pairing prompt"
+    )
+    args = parser.parse_args()
+    if args.desktop and args.action != "up":
+        parser.error("--desktop is available with up")
+    name = args.profile
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", name):
+        raise ValueError("Invalid profile name")
+    index = tomllib.loads((CONFIG / "permissions.toml").read_text())
+    path = (CONFIG / index["connections"][name]).resolve(strict=True)
+    if not path.is_relative_to(CONFIG.resolve()):
+        raise ValueError("Profile outside the local configuration directory")
+    conf = tomllib.loads(path.read_text())
+    if args.desktop and conf.get("desktop_pairing") is not True:
+        raise ValueError("Desktop client pairing is not enabled in this profile")
+    url = checked_origin(conf["origin"])
+    access = conf["max_link_access"]
+    if access not in MODES:
+        raise ValueError("Invalid T3 access level")
+    location = ["--base-dir", conf["mac_base_dir"]] if conf.get("mac_base_dir") else []
+    provider = conf["provider"]
+    if provider["type"] == "docker":
+        ensure, pair = docker_provider(provider, name)
+    elif provider["type"] == "command":
+        setup = external_command(provider, "ensure")
+        pairing = external_command(provider, "pair")
+
+        def ensure():
+            return str(UUID(json.loads(output(setup))["environmentId"]))
+
+        def pair():
+            return json.loads(output(pairing))["credential"]
+    else:
+        raise ValueError("Unknown provisioning provider")
+    STATE.mkdir(mode=0o700, exist_ok=True, parents=True)
+    receipt = STATE / (name + ".json")
+    with (STATE / (name + ".lock")).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if args.action == "up":
+            target = ensure()
+        else:
+            saved = json.loads(receipt.read_text())
+            if (saved["origin"], saved["macBaseDir"]) != (
+                url,
+                conf.get("mac_base_dir"),
+            ):
+                raise ValueError("Profile target changed since pairing")
+            target = saved["environmentId"]
+        allowed = conf.get("allowed_environment_ids")
+        if allowed is not None and target not in allowed:
+            raise ValueError("Provisioned environment is outside the profile allowlist")
+        req = Request(
+            url + "/.well-known/t3/environment",
+            headers={"User-Agent": "Remote-Agent/T3"},
+        )
+
+        def descriptor():
+            with build_opener(NoRedirect()).open(req, timeout=8) as remote:
+                return json.loads(remote.read(65537))
+
+        remote = wait_for(descriptor) if args.action == "up" else descriptor()
+        if remote["environmentId"] != target or remote["platform"]["os"] != "linux":
+            raise ValueError(
+                "Public endpoint does not match the provisioned Linux environment"
+            )
+
+        def linked():
+            return any(
+                row["environmentId"] == target
+                and row["access"] == access
+                and url in row["urls"]
+                and row["status"] == "reachable"
+                for row in native_links(location)
+            )
+
+        if not linked():
+            if args.action == "status":
+                raise ValueError(
+                    "Native T3 link is not reachable at the configured access level"
+                )
+            code = pair()
+            if not isinstance(code, str) or not code.strip():
+                raise ValueError("Provider returned no pairing credential")
+            result = execute(
+                [
+                    "t3",
+                    "environment",
+                    "link",
+                    url,
+                    *location,
+                    "--access",
+                    access,
+                    "--pairing-code",
+                    code,
+                ]
+            )
+            if result.returncode:
+                diagnostic = (
+                    (result.stderr + result.stdout).replace(code, "[redacted]").strip()
+                )
+                raise ValueError(
+                    diagnostic.splitlines()[0]
+                    if diagnostic
+                    else "Native T3 pairing failed"
+                )
+            if not linked():
+                raise ValueError("T3 could not verify the new link")
+        value = {
+            "environmentId": target,
+            "origin": url,
+            "platform": "linux",
+            "access": access,
+            "status": "reachable",
+            "macBaseDir": conf.get("mac_base_dir"),
+        }
+        if args.action == "up":
+            with tempfile.NamedTemporaryFile(dir=STATE, mode="w", delete=False) as f:
+                json.dump(value, f)
+            os.replace(f.name, receipt)
+        if args.desktop:
+            open_desktop_pairing(name, url, pair())
+            value["desktopPairing"] = "confirmation-requested"
+        print(json.dumps(value, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        main()
+    except (KeyError, OSError, ValueError) as error:
+        sys.exit(str(error))

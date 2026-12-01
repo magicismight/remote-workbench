@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+if [ "$#" -gt 0 ]; then exec "$@"; fi
+# Fresh Linux hosts accept scoped T3 peer pairings. Keep any mounted operator settings.
+state_dir="${T3CODE_HOME:-$HOME/.t3}/userdata"
+mkdir -p "$state_dir"
+if [ ! -e "$state_dir/settings.json" ]; then
+  (umask 077; set -C; printf '%s\n' '{"linkedEnvironmentsEnabled":true}' > "$state_dir/settings.json") || test -f "$state_dir/settings.json"
+fi
+# The container supervisor owns the foreground server. Configure access once per boot.
+t3 up --headless --yes --lan --no-connect >/dev/null
+exec t3 serve --lan --host 0.0.0.0 --port 3773 >/dev/null

@@ -1,0 +1,21 @@
+[defaults]
+exclude = ["**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/node_modules/**"]
+
+[project]
+root = "/absolute/path/to/your/worktree"
+
+[project.snapshot]
+include = ["README.md", "package.json", "src/**", "tests/**"]
+
+[project.apply]
+paths = ["src/**", "tests/**"]
+
+[[project.runs]]
+conversation = "lab"
+agent = "claude"
+provider_instance = "claudeAgent"
+model = "claude-opus-5-5"
+workspace = "local-docker"
+checkout_image = "node:24-bookworm-slim"
+checkout_network = false
+return_tool_output = true

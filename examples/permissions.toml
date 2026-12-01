@@ -1,0 +1,5 @@
+[connections]
+lab = "connections/lab.toml"
+
+[projects]
+demo = "projects/demo.toml"

@@ -1,0 +1,11 @@
+origin = "http://127.0.0.1:47841"
+max_link_access = "approval-required"
+desktop_pairing = true
+# After 'remote-agent up lab', paste the verified ID here and uncomment:
+# allowed_environment_ids = ["YOUR-VERIFIED-ENVIRONMENT-UUID"]
+
+[provider]
+type = "docker"
+context = "default"  # Use the context where the T3 host image was built.
+image = "remote-workbench:dev"
+publish = "127.0.0.1:47841:3773"

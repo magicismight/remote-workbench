@@ -1,0 +1,757 @@
+#!/usr/bin/env python3
+"""Run a remote T3 agent against an offline copy of a Mac worktree."""
+
+import argparse
+import base64
+import contextlib
+import fcntl
+import getpass
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+import uuid
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+CONFIG = Path.home() / ".config/remote-agent"
+STATE = Path.home() / "Library/Application Support/remote-agent"
+ACCESS = ["read-only", "approval-required", "auto-accept-edits", "auto", "full-access"]
+# T3's external client reads forward by default. A high exclusive cursor selects the newest page.
+LATEST_POSITION = 2**53 - 1
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+http = build_opener(NoRedirect())
+gateway_headers = {}
+
+
+def origin(value):
+    url = urlsplit(value)
+    if (
+        not url.hostname
+        or url.username
+        or url.password
+        or url.query
+        or url.fragment
+        or url.path not in ("", "/")
+        or not (
+            url.scheme == "https"
+            or (
+                url.scheme == "http"
+                and url.hostname in ("127.0.0.1", "::1", "localhost")
+            )
+        )
+    ):
+        raise ValueError("Expected an HTTPS origin or a loopback HTTP origin")
+    return value.rstrip("/")
+
+
+def request(url, data=None, headers=None, method=None):
+    u = urlsplit(url)
+    headers = {**gateway_headers.get((u.scheme, u.netloc), {}), **(headers or {})}
+    if isinstance(data, dict):
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(data).encode()
+    headers.setdefault("User-Agent", "Remote-Agent/1 T3-MCP")
+    req = Request(url, data=data, headers=headers, method=method)
+    with http.open(req, timeout=65) as response:
+        body = response.read(12_000_001)
+        if len(body) > 12_000_000:
+            raise ValueError("Response too large")
+        if response.headers.get_content_type() == "text/event-stream":
+            result = [
+                json.loads(line[6:])
+                for line in body.splitlines()
+                if line.startswith(b"data: ")
+            ]
+            value = next((v for v in result if "result" in v or "error" in v), None)
+        else:
+            value = json.loads(body) if body.strip() else None
+        return value, response.headers
+
+
+def toml(path):
+    with path.open("rb") as fp:
+        return tomllib.load(fp)
+
+
+def profile(index, group, name):
+    path = (CONFIG / index[group][name]).resolve()
+    if not path.is_relative_to(CONFIG.resolve()):
+        raise ValueError("Profile outside the local configuration directory")
+    return toml(path)
+
+
+def save(path, value):
+    path.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
+        json.dump(value, f, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, path)
+
+
+def read(path):
+    return json.loads(path.read_text())
+
+
+def b64(data):
+    return base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+
+def login(base, access):
+    pairing = (
+        getpass.getpass("T3 pairing code: ")
+        if sys.stdin.isatty()
+        else sys.stdin.readline().strip()
+    )
+    if not pairing:
+        raise ValueError("Missing T3 pairing code")
+    redirect = "http://127.0.0.1/remote-agent"
+    registration, _ = request(
+        base + "/oauth/mcp/register",
+        {"client_name": "Remote Agent", "redirect_uris": [redirect]},
+    )
+    verifier, state = secrets.token_urlsafe(48), secrets.token_urlsafe(24)
+    resource = base + "/mcp"
+    authorization = {
+        "response_type": "code",
+        "client_id": registration["client_id"],
+        "redirect_uri": redirect,
+        "state": state,
+        "resource": resource,
+        "code_challenge": b64(hashlib.sha256(verifier.encode()).digest()),
+        "code_challenge_method": "S256",
+    }
+    reply, _ = request(
+        base + "/oauth/mcp/decision",
+        {
+            "authorization": authorization,
+            "decision": {"_tag": "pairing-code", "access": access, "code": pairing},
+        },
+    )
+    back = urlsplit(reply["redirectTo"])
+    query = parse_qs(back.query)
+    if (
+        back._replace(query="", fragment="").geturl() != redirect
+        or query.get("state") != [state]
+        or query.get("iss") != [base]
+    ):
+        raise ValueError("T3 OAuth callback identity mismatch")
+    fields = {
+        "grant_type": "authorization_code",
+        "code": query["code"][0],
+        "client_id": registration["client_id"],
+        "redirect_uri": redirect,
+        "code_verifier": verifier,
+        "resource": resource,
+    }
+    result, _ = request(
+        base + "/oauth/mcp/token",
+        urlencode(fields).encode(),
+        {"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    return {
+        "token": result["access_token"],
+        "expires": time.time() + result["expires_in"],
+        "access": access,
+    }
+
+
+@contextlib.contextmanager
+def session(base, token, linked_environment=None):
+    headers = {
+        "Accept": "application/json, text/event-stream",
+        "Authorization": "Bearer " + token,
+    }
+    endpoint = base + "/mcp"
+
+    def rpc(method, params, notify=False):
+        msg = {"jsonrpc": "2.0", "method": method, "params": params}
+        if not notify:
+            msg["id"] = secrets.randbelow(2**31)
+        result, meta = request(endpoint, msg, headers)
+        if meta.get("mcp-session-id"):
+            headers["mcp-session-id"] = meta["mcp-session-id"]
+        if not notify:
+            if not result or result.get("id") != msg["id"] or "result" not in result:
+                raise ValueError(
+                    "T3 rejected "
+                    + method
+                    + ": "
+                    + str((result or {}).get("error", ""))
+                )
+            return result["result"]
+
+    def call(tool, args):
+        if linked_environment is not None:
+            args = {**args, "environmentId": linked_environment}
+        res = rpc("tools/call", {"name": tool, "arguments": args})
+        if res.get("isError"):
+            raise ValueError(
+                tool
+                + ": "
+                + " ".join(c.get("text", "") for c in res.get("content", []))[:700]
+            )
+        return res["structuredContent"]
+
+    try:
+        init = rpc(
+            "initialize",
+            {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "Remote Agent", "version": "1"},
+            },
+        )
+        headers["mcp-protocol-version"] = init["protocolVersion"]
+        rpc("notifications/initialized", {}, notify=True)
+        yield call
+    finally:
+        if "mcp-session-id" in headers:
+            with contextlib.suppress(HTTPError, URLError, TimeoutError):
+                request(endpoint, headers=headers, method="DELETE")
+
+
+def names(raw):
+    return [os.fsdecode(n) for n in raw.split(b"\0") if n]
+
+
+def allowed(name, includes, excludes):
+    path = Path(name)
+    return (
+        not path.is_absolute()
+        and not any(part.casefold() in {"..", ".git"} for part in path.parts)
+        and any(path.full_match(p, case_sensitive=True) for p in includes)
+        and not any(path.full_match(p, case_sensitive=True) for p in excludes)
+    )
+
+
+def git(directory, *args, data=None, work=None):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_LITERAL_PATHSPECS="1",
+        GIT_AUTHOR_NAME="Remote Agent",
+        GIT_COMMITTER_NAME="Remote Agent",
+        GIT_AUTHOR_EMAIL="local@invalid",
+        GIT_COMMITTER_EMAIL="local@invalid",
+    )
+    cmd = ["git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.autocrlf=false"]
+    if work is not None:
+        cmd.extend(
+            ["--git-dir=" + str(directory / "objects.git"), "--work-tree=" + str(work)]
+        )
+    return subprocess.run(
+        cmd + list(args),
+        input=data,
+        cwd=work or directory,
+        env=env,
+        check=True,
+        stdout=subprocess.PIPE,
+    ).stdout
+
+
+def capture(directory, work, files, parent=None):
+    paths = []
+    for name in files:
+        p = work / name
+        if p.resolve() != p or not p.is_relative_to(work):
+            raise ValueError("Unsafe checkout path: " + name)
+        if p.exists():
+            if not p.is_file():
+                raise ValueError("Expected regular file: " + name)
+            paths.append(os.fsencode(name) + b"\0")
+    git(directory, "read-tree", "--empty", work=work)
+    if paths:
+        git(
+            directory,
+            "add",
+            "-f",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+            data=b"".join(paths),
+            work=work,
+        )
+    tree = git(directory, "write-tree", work=work).decode().strip()
+    args = ["commit-tree", tree]
+    if parent:
+        args.extend(["-p", parent])
+    return git(directory, *args, "-m", "Workspace snapshot", work=work).decode().strip()
+
+
+def prepare_checkout(directory, cfg):
+    project = cfg["project"]
+    root = Path(project["root"]).resolve(strict=True)
+    work = directory / "checkout"
+    work.mkdir()
+    git(directory, "init", "--bare", "-q", "objects.git")
+    files = []
+    for name in names(
+        git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+    ):
+        src = root / name
+        if not allowed(
+            name, project["snapshot"]["include"], cfg["defaults"]["exclude"]
+        ):
+            continue
+        if not src.exists() and not src.is_symlink():
+            continue
+        if src.resolve() != src or not src.is_file():
+            raise ValueError("Snapshot needs a regular file: " + name)
+        dst = work / name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        files.append(name)
+    return capture(directory, work, files)
+
+
+def changes(directory, cfg, record, apply):
+    root = Path(cfg["project"]["root"]).resolve(strict=True)
+    work = directory / "checkout"
+    files = []
+    for parent, subdirs, entries in os.walk(work):
+        if (
+            ".git" in subdirs
+            or ".git" in entries
+            or any((Path(parent) / d).is_symlink() for d in subdirs)
+        ):
+            raise ValueError("Checkout contains a nested repository or directory link")
+        files.extend((Path(parent) / f).relative_to(work).as_posix() for f in entries)
+    base = record["base"]
+    remote = capture(directory, work, files, base)
+    options = ["--no-ext-diff", "--no-textconv", "--no-renames"]
+    paths = names(
+        git(directory, "diff", "--name-only", "-z", *options, base, remote, work=work)
+    )
+    if not apply:
+        patch = directory / "changes.patch"
+        patch.write_bytes(
+            git(directory, "diff", "--binary", *options, base, remote, work=work)
+        )
+        return {"files": paths, "patch": str(patch)}
+    denied = [
+        p
+        for p in paths
+        if not allowed(p, cfg["project"]["apply"]["paths"], cfg["defaults"]["exclude"])
+    ]
+    if denied:
+        raise ValueError("Writeback outside policy: " + ", ".join(denied))
+    if not paths:
+        return {"applied": []}
+    # Preserve other baseline entries while taking current Mac content only for touched paths.
+    with tempfile.TemporaryDirectory(dir=directory) as staging:
+        current = Path(staging)
+        git(directory, "read-tree", base, work=current)
+        git(directory, "checkout-index", "-a", work=current)
+        for name in paths:
+            src, dst = root / name, current / name
+            if src.resolve() != src:
+                raise ValueError("Mac path crosses a link: " + name)
+            if src.is_file():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+            elif src.exists():
+                raise ValueError("Mac path is not a file: " + name)
+            else:
+                dst.unlink(missing_ok=True)
+        entries = [
+            p.relative_to(current).as_posix() for p in current.rglob("*") if p.is_file()
+        ]
+        mac = capture(directory, current, entries, base)
+        merged = (
+            git(directory, "merge-tree", "--write-tree", mac, remote, work=current)
+            .decode()
+            .strip()
+        )
+        patch = git(directory, "diff", "--binary", *options, mac, merged, work=current)
+        if patch:
+            git(root, "apply", "--check", "--binary", "-", data=patch)
+            git(root, "apply", "--binary", "-", data=patch)
+    return {"applied": paths}
+
+
+def local_docker():
+    # The provisioning context may point to Linux. The checkout belongs to the Mac.
+    host = os.environ.get("DOCKER_HOST")
+    if os.environ.get("DOCKER_CONTEXT") or not host:
+        host = subprocess.check_output(
+            ["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
+            text=True,
+        ).strip()
+    if not host.startswith("unix:///"):
+        raise ValueError("Select a local Docker socket for workspace operations")
+    return ["docker", "--host", host]
+
+
+def bridge(directory, record, rule, mode, call):
+    if not rule.get("return_tool_output") or rule.get("checkout_network") is not False:
+        raise ValueError(
+            "Project has not authorized offline execution with returned output"
+        )
+    thread = record["threadId"]
+    run = record["runId"]
+    page = call(
+        "t3_thread_read",
+        {
+            "threadId": thread,
+            "view": "messages",
+            "beforePosition": LATEST_POSITION,
+            "limit": 100,
+            "maxCharsPerItem": 20000,
+        },
+    )
+    detail = page["thread"]
+    if (
+        detail["threadId"] != thread
+        or detail["latestRunId"] != run
+        or detail["providerInstanceId"] != rule.get("provider_instance", rule["agent"])
+        or detail["model"] != rule["model"]
+        or ACCESS.index(detail["runtimeMode"]) > ACCESS.index(mode)
+    ):
+        raise ValueError("Remote thread has changed since the authorized turn")
+    history = page["recentRuns"]
+    if not any(r["runId"] == run and r["status"] == "completed" for r in history):
+        raise ValueError("Wait for the current remote turn to complete")
+    items = [
+        i
+        for i in page["items"]
+        if i["runId"] == run
+        and i["type"] == "assistant_message"
+        and i["sourceThreadId"] == thread
+        and not i.get("subagentId")
+    ]
+    if not items or items[-1]["textTruncated"]:
+        raise ValueError("No complete assistant message for this turn")
+    item = items[-1]
+    try:
+        action = json.loads(item["text"])
+    except (TypeError, ValueError):
+        return {"finished": True, "reply": item["text"]}
+    if not isinstance(action, dict) or set(action) != {"remote_agent_shell"}:
+        return {"finished": True, "reply": item["text"]}
+    command = action["remote_agent_shell"]
+    if not isinstance(command, str) or not command.strip():
+        raise ValueError("Invalid shell request")
+    key = hashlib.sha256((thread + "\n" + item["itemId"]).encode()).hexdigest()
+    entry = directory / (key + ".json")
+    if entry.exists():
+        op = read(entry)
+        if "result" not in op:
+            raise ValueError(
+                "Interrupted command. Inspect the checkout before sending a recovery message"
+            )
+    else:
+        op = {
+            "command": command,
+            "itemId": item["itemId"],
+            "threadId": thread,
+            "runId": run,
+        }
+        docker = local_docker()
+        save(entry, op)
+        argv = [
+            *docker,
+            "run",
+            "--rm",
+            "--pull=never",
+            "--network=none",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--read-only",
+            "--tmpfs",
+            "/tmp:size=128m",
+            "--pids-limit=128",
+            "--cpus=1",
+            "--memory=1g",
+            "-u",
+            f"{os.getuid()}:{os.getgid()}",
+            "--mount",
+            "type=bind,src=" + str(directory / "checkout") + ",dst=/repo",
+            "-w",
+            "/repo",
+            "-i",
+            "--entrypoint",
+            "timeout",
+            rule["checkout_image"],
+            "-k",
+            "3",
+            "100",
+            "sh",
+            "-s",
+        ]
+        with tempfile.TemporaryFile() as source:
+            source.write(command.encode())
+            source.seek(0)
+            with subprocess.Popen(
+                argv, stdin=source, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+            ) as proc:
+                output = bytearray()
+                while chunk := proc.stdout.read(16384):
+                    output.extend(chunk[: max(0, 53001 - len(output))])
+                code = proc.wait()
+        op["result"] = {
+            "exitCode": code,
+            "output": output[:53000].decode(errors="replace"),
+            "truncated": len(output) > 53000,
+        }
+        save(entry, op)
+    # A deterministic delivery ID deduplicates a lost T3 acknowledgement.
+    record["pending"] = [
+        "t3_thread_send",
+        {
+            "threadId": thread,
+            "clientRequestId": str(uuid.UUID(key[:32])),
+            "message": "[Mac offline checkout result]\n"
+            + json.dumps(op["result"], ensure_ascii=False),
+        },
+    ]
+    save(directory / "run.json", record)
+    return None
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="action", required=True)
+    sub.add_parser("discover").add_argument("origin")
+    for action in (
+        "login",
+        "providers",
+        "start",
+        "send",
+        "read",
+        "wait",
+        "retry",
+        "step",
+        "diff",
+        "apply",
+    ):
+        p = sub.add_parser(action)
+        p.add_argument(
+            "--connection",
+            required=True,
+            help="name in the fixed local permissions.toml",
+        )
+        if action == "start":
+            p.add_argument("--project", required=True)
+            p.add_argument("--agent", required=True)
+            p.add_argument("--model", required=True)
+        if action in ("send", "read", "wait", "retry", "step", "diff", "apply"):
+            p.add_argument("run", type=uuid.UUID)
+    args = parser.parse_args()
+    if args.action == "discover":
+        return request(origin(args.origin) + "/.well-known/t3/environment")[0]
+    index = toml(CONFIG / "permissions.toml")
+    conn = profile(index, "connections", args.connection)
+    if not conn.get("allowed_environment_ids"):
+        raise ValueError("No authorized T3 environment for " + args.connection)
+    base = origin(conn["origin"])
+    linked_environment = conn.get("linked_environment_id")
+    if linked_environment is not None:
+        linked_environment = str(uuid.UUID(linked_environment))
+    local_action = args.action in ("diff", "apply")
+    if local_action:
+        env_id = read(STATE / "runs" / str(args.run) / "run.json")["environment"]
+        if env_id not in conn["allowed_environment_ids"]:
+            raise ValueError("Run environment is outside the local allowlist")
+    else:
+        url = urlsplit(base)
+        extra = {}
+        for header, env_name in conn.get("gateway_header_env", {}).items():
+            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]*", header) or header.lower() in {
+                "authorization",
+                "host",
+                "cookie",
+                "content-length",
+                "transfer-encoding",
+                "connection",
+            }:
+                raise ValueError("Invalid gateway header")
+            extra[header] = os.environ[env_name]
+        gateway_headers[(url.scheme, url.netloc)] = extra
+        env_id = request(base + "/.well-known/t3/environment")[0]["environmentId"]
+        if env_id not in conn["allowed_environment_ids"]:
+            raise ValueError("Server identity is outside the local allowlist")
+        key = hashlib.sha256((base + "\n" + env_id).encode()).hexdigest()
+        credential = STATE / "auth" / (key + ".json")
+        max_access = conn["max_link_access"]
+        if max_access not in ACCESS:
+            raise ValueError("Unknown access level")
+        if args.action == "login":
+            save(credential, login(base, max_access))
+            return {"environmentId": env_id, "access": max_access}
+        auth = read(credential)
+        if auth["expires"] <= time.time() or ACCESS.index(
+            auth["access"]
+        ) > ACCESS.index(max_access):
+            raise ValueError(
+                "T3 credential expired or exceeds the configured ceiling; run login"
+            )
+        if args.action == "providers":
+            with session(base, auth["token"], linked_environment) as call:
+                return call("orchestrator_capabilities", {})
+    run = str(uuid.uuid4()) if args.action == "start" else str(args.run)
+    directory = STATE / "runs" / run
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        path = directory / "run.json"
+        if args.action == "start":
+            record = {
+                "environment": env_id,
+                "origin": base,
+                "connection": args.connection,
+                "linkedEnvironment": linked_environment,
+                "project": args.project,
+                "agent": args.agent,
+                "model": args.model,
+            }
+        else:
+            record = read(path)
+        if record.get("linkedEnvironment") != linked_environment:
+            raise ValueError("The run belongs to a different linked environment")
+        if (record["environment"], record["origin"], record["connection"]) != (
+            env_id,
+            base,
+            args.connection,
+        ):
+            raise ValueError("Run belongs to another connection")
+        cfg = profile(index, "projects", record["project"])
+        project = cfg["project"]
+        rules = [
+            r
+            for r in project["runs"]
+            if (r["agent"], r["model"], r["conversation"])
+            == (record["agent"], record["model"], args.connection)
+        ]
+        if len(rules) != 1:
+            raise ValueError("Agent/model/connection not authorized by project")
+        rule = rules[0]
+        if (
+            args.action in ("step", "diff", "apply")
+            and rule["workspace"] != "local-docker"
+        ):
+            raise ValueError("This run has no local checkout")
+        if record.get("base") and (
+            record.get("projectRoot") != str(Path(project["root"]).resolve())
+            or rule["workspace"] != "local-docker"
+        ):
+            raise ValueError("Checkout binding changed since launch")
+        if args.action in ("diff", "apply"):
+            if args.action == "apply" and conn["max_link_access"] == "read-only":
+                raise ValueError("Writeback requires a writable connection profile")
+            return changes(directory, cfg, record, args.action == "apply")
+        if rule["workspace"] in ("scratch", "local-docker"):
+            target = {"scratch": True}
+        elif rule["workspace"] == "remote-project" and rule.get("remote_project_id"):
+            target = {"projectId": rule["remote_project_id"]}
+        else:
+            raise ValueError(
+                "A remote T3 thread needs a bound remote workspace or an explicit scratch rule"
+            )
+        mode = min((max_access, auth["access"]), key=ACCESS.index)
+        if mode == "read-only" and args.action not in ("read", "wait"):
+            raise ValueError("Read-only credential")
+        if args.action in ("start", "send"):
+            if record.get("pending"):
+                raise ValueError(
+                    "Previous delivery is pending; use retry with this run"
+                )
+            message = sys.stdin.read(120001).strip()
+            if not message or len(message) > 120000:
+                raise ValueError("Expected a task on stdin, up to 120000 characters")
+            if args.action == "start":
+                title = message.splitlines()[0][:80]
+                if rule["workspace"] == "local-docker":
+                    if (
+                        not rule.get("checkout_image")
+                        or rule.get("checkout_network") is not False
+                        or not rule.get("return_tool_output")
+                    ):
+                        raise ValueError(
+                            "Local checkout needs a configured offline image and authorized tool output"
+                        )
+                    record["projectRoot"] = str(
+                        Path(project["root"]).resolve(strict=True)
+                    )
+                    record["base"] = prepare_checkout(directory, cfg)
+                    message = (
+                        "The project exists only in an offline Mac checkout. All project operations use "
+                        "the Mac bridge. Do not invoke built-in tools, remote Bash, or subagents. "
+                        "When you need the Mac, your entire final response for that turn must be a "
+                        'single JSON object: {"remote_agent_shell": "shell command"}. '
+                        "Stop immediately after that object and wait for a new user message. The Mac "
+                        "will run the command and send its exit code and output. Once the task is done, "
+                        "reply in plain text.\n\n" + message
+                    )
+                tool = "t3_thread_launch"
+                payload = dict(
+                    target,
+                    title=title,
+                    runtimeMode=mode,
+                    modelSelection={
+                        "instanceId": rule.get("provider_instance", rule["agent"]),
+                        "model": rule["model"],
+                    },
+                )
+            else:
+                tool, payload = "t3_thread_send", {"threadId": record["threadId"]}
+            payload.update(message=message, clientRequestId=str(uuid.uuid4()))
+            record["pending"] = [tool, payload]
+            save(path, record)
+            print("Local run " + run, file=sys.stderr, flush=True)
+        with session(base, auth["token"], linked_environment) as call:
+            if args.action in ("read", "wait"):
+                fields = {"threadId": record["threadId"]}
+                if args.action == "wait":
+                    fields.update(runId=record["runId"], timeoutMs=30000)
+                else:
+                    fields.update(beforePosition=LATEST_POSITION)
+                return call("t3_thread_" + args.action, fields)
+            if args.action == "step" and not record.get("pending"):
+                done = bridge(directory, record, rule, mode, call)
+                if done is not None:
+                    return done
+            if not record.get("pending"):
+                return record["last"]
+            tool, payload = record["pending"]
+            if mode == "read-only" or (
+                tool == "t3_thread_launch"
+                and ACCESS.index(payload["runtimeMode"]) > ACCESS.index(mode)
+            ):
+                raise ValueError(
+                    "Pending action exceeds the current connection ceiling"
+                )
+            result = call(tool, payload)
+            save(directory / (payload["clientRequestId"] + ".receipt.json"), result)
+            record.update(
+                threadId=result["threadId"],
+                runId=result["runId"],
+                last=result,
+                pending=None,
+            )
+            save(path, record)
+            return {"localRun": run, **result}
+
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps(main(), ensure_ascii=False, indent=2))
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+        sys.exit(str(exc))
