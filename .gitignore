@@ -6,3 +6,5 @@ __pycache__/
 .env.*
 *.inetloc
 .ruff_cache/
+node_modules/
+/reading-room-*/

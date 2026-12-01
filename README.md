@@ -110,3 +110,7 @@ The adapter owns placement, account leases, secret delivery, and shutdown. Prese
 ## Verification
 
 Run `python3 -m unittest discover -s tests -v`. Set `WORKBENCH_TEST_IMAGE` to a local image containing a POSIX shell and GNU timeout to include the Docker round trip. The test uses a simulated T3 reply, a real Git worktree, and the same Docker execution and writeback code used by the CLI.
+
+## End-to-end frontend example
+
+Run `./bin/frontend-demo <connection-profile> --output ./reading-room-run` on a Mac. It opens a T3 Code conversation, runs a cloud Claude against the Mac project, tests the initial app and a follow-up change in Chrome, and sends the screenshots to the same conversation for a visual check. Use `./bin/workspace-file` to exchange individual binary files with the Linux workspace. See the [demo setup and artifacts](experiments/frontend-demo/README.md).

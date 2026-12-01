@@ -7,11 +7,18 @@ const { randomUUID } = require("node:crypto");
 const readline = require("node:readline");
 const { setTimeout: delay } = require("node:timers/promises");
 
+const frontend = fs.existsSync(path.join(__dirname, "frontend.cjs"))
+  ? require("./frontend.cjs")
+  : null;
+const filePeer = fs.existsSync(path.join(__dirname, "file-peer.cjs"))
+  ? require("./file-peer.cjs")
+  : null;
+const thread = fs.existsSync(path.join(__dirname, "thread.cjs")) ? require("./thread.cjs") : null;
 const files = new Set(["sum.cjs", "sum.test.cjs"]);
 const testCommand = "node --test sum.test.cjs";
 const root = process.env.WB_SESSION;
 const route = __filename;
-const cwd = root && path.join(root, "project");
+const cwd = process.env.WB_PROJECT || (root && path.join(root, "project"));
 let sequence = 0;
 const wire = (message) =>
   console.log(
@@ -29,7 +36,7 @@ async function request(operation) {
   const id = randomUUID();
   jsonFile(path.join(root, "io", id + ".req"), operation);
   const receipt = path.join(root, "io", id + ".res");
-  for (let n = 0; n < 200; n++) {
+  for (let n = 0; n < (frontend || filePeer ? 1200 : 200); n++) {
     if (fs.existsSync(receipt)) {
       const response = JSON.parse(fs.readFileSync(receipt));
       if (response.error) throw Error(response.error);
@@ -47,7 +54,9 @@ async function hook() {
   try {
     const t = input.tool_name,
       args = input.tool_input;
-    if (event === "PreToolUse" && t === "Bash") {
+    if (frontend) {
+      Object.assign(output, await frontend.hook({ input, event, root, cwd, route, request }));
+    } else if (event === "PreToolUse" && t === "Bash") {
       if (args.command.trim() !== testCommand || args.run_in_background)
         throw Error("Fixture supports only: " + testCommand);
       // The command is dispatched only when the rewritten Bash tool actually runs.
@@ -102,14 +111,14 @@ async function runClaude(prompt, phase, sessionId) {
     "--permission-mode",
     "dontAsk",
     "--tools",
-    "Read,Edit,Bash",
+    frontend ? "Read,Write,Edit,Bash" : "Read,Edit,Bash",
     "--settings",
     path.join(root, "settings.json"),
     "--setting-sources",
     "",
     "--strict-mcp-config",
     "--max-turns",
-    "16",
+    frontend ? "32" : "16",
     "--output-format",
     "stream-json",
     "--verbose",
@@ -123,7 +132,7 @@ async function runClaude(prompt, phase, sessionId) {
     child.once("error", reject);
     child.once("close", resolve);
   });
-  const kill = setTimeout(() => child.kill(), 160000);
+  const kill = setTimeout(() => child.kill(), frontend ? 390000 : 160000);
   for await (const line of readline.createInterface({ input: child.stdout })) {
     let m;
     try {
@@ -133,7 +142,13 @@ async function runClaude(prompt, phase, sessionId) {
     }
     if (m.type === "assistant" || m.type === "user") {
       for (const b of Array.isArray(m.message?.content) ? m.message.content : []) {
-        if (b.type === "tool_use") wire({ phase, tool: b.name, id: b.id, input: b.input });
+        if (b.type === "tool_use")
+          wire({
+            phase,
+            tool: b.name,
+            id: b.id,
+            input: frontend && b.name !== "Bash" ? { file_path: b.input.file_path } : b.input,
+          });
         if (b.type === "tool_result")
           wire({
             phase,
@@ -151,6 +166,7 @@ async function runClaude(prompt, phase, sessionId) {
         phase,
         sessionId: recordedSession,
         finished: m.subtype,
+        isError: !!m.is_error,
         answer: m.result,
         models: Object.keys(m.modelUsage || {}),
       });
@@ -168,8 +184,10 @@ async function run() {
   const handler = { type: "command", command: "node " + route + " hook", timeout: 30 };
   jsonFile(path.join(root, "settings.json"), {
     hooks: {
-      PreToolUse: [{ matcher: "Bash|Read|Edit", hooks: [handler] }],
-      PostToolUse: [{ matcher: "Edit", hooks: [handler] }],
+      PreToolUse: [
+        { matcher: frontend ? "Bash|Read|Edit|Write" : "Bash|Read|Edit", hooks: [handler] },
+      ],
+      PostToolUse: [{ matcher: frontend ? "Edit|Write" : "Edit", hooks: [handler] }],
     },
   });
   const sent = new Set();
@@ -180,12 +198,32 @@ async function run() {
     }
   }, 80);
   const input = readline.createInterface({ input: process.stdin });
+  let parts = "";
   input.on("line", (line) => {
+    if (line.startsWith("PART:")) {
+      parts += line.slice(5);
+      return;
+    }
+    if (line === "ACKPART") {
+      line = "ACK:" + parts;
+      parts = "";
+    }
     if (!line.startsWith("ACK:")) return;
     const msg = JSON.parse(Buffer.from(line.slice(4), "base64").toString());
     if (sent.has(msg.id + ".req")) jsonFile(path.join(io, msg.id + ".res"), msg.response);
   });
   try {
+    if (filePeer) {
+      await filePeer({ request, wire });
+      wire({ done: true });
+      return;
+    }
+    if (frontend) {
+      if (thread) await thread({ root, route, request, wire, run: frontend.run });
+      else await frontend.run({ wire, runClaude, request });
+      wire({ done: true });
+      return;
+    }
     const prompt =
       "Run node --test sum.test.cjs to reproduce the failing test. Read sum.cjs and sum.test.cjs, fix the implementation in sum.cjs, rerun the same test, and report its result.";
     wire({ phase: "online", prompt });
@@ -203,7 +241,9 @@ async function run() {
 
 (async () => {
   if (process.argv[2] === "hook") await hook();
-  else if (process.argv[2] === "test") {
+  else if (frontend && process.argv[2] === "shell") {
+    await frontend.shell({ root, request, id: process.argv[3] });
+  } else if (process.argv[2] === "test") {
     try {
       const r = await request({ op: "test" });
       process.stdout.write(r.output);
@@ -214,6 +254,7 @@ async function run() {
     }
   } else await run();
 })().catch((e) => {
+  if (!process.argv[2]) wire({ fatal: e.message });
   console.error(e.message);
   process.exitCode = 1;
 });

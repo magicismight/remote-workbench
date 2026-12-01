@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""Create, modify and browser-test a new frontend with a remote Claude and a Mac workspace."""
+
+import argparse
+import json
+import os
+import secrets
+import subprocess
+import sys
+from pathlib import Path
+
+from workbench_connection import control, environment, settings_for, transfer
+from workbench_t3 import (
+    authenticate,
+    open_thread,
+    read_thread,
+    send,
+    summarize,
+    wait_turn,
+)
+
+repo = Path(__file__).resolve().parents[1]
+demo = repo / "experiments/frontend-demo"
+
+
+def attach_worktree(output):
+    # Attach Git only after the cloud session has released the project mount.
+    project = output / "project"
+    admin = output / ".checkout"
+    git = ["git", "--git-dir", str(output / "history.git")]
+    subprocess.run(
+        [
+            *git,
+            "worktree",
+            "add",
+            "-q",
+            "--no-checkout",
+            "-b",
+            "reading-room",
+            admin,
+            "HEAD",
+        ],
+        check=True,
+    )
+    (admin / ".git").rename(project / ".git")
+    admin.rmdir()
+    subprocess.run(
+        [*git, "worktree", "repair", project], check=True, capture_output=True
+    )
+    subprocess.run(["git", "-C", project, "reset", "--mixed", "-q", "HEAD"], check=True)
+    if subprocess.check_output(["git", "-C", project, "status", "--porcelain"]):
+        raise ValueError("The project worktree differs from the verified revision")
+
+
+def review_images(settings, env, auth, thread, output):
+    artifacts = output / "artifacts"
+    script = "import {captureVisualChallenge} from './browser.mjs'; console.log(JSON.stringify(await captureVisualChallenge(...process.argv.slice(1))))"
+    challenge = json.loads(
+        subprocess.check_output(
+            [
+                "node",
+                "--input-type=module",
+                "-e",
+                script,
+                output / "project",
+                artifacts,
+            ],
+            cwd=demo,
+            text=True,
+        )
+    )
+    group = Path(thread["worktreePath"]).name + "/review-" + secrets.token_hex(4)
+    images = [
+        artifacts / name
+        for name in [challenge["filename"], "change-desktop.png", "change-mobile.png"]
+    ]
+    upload = transfer(settings, env, "push", group, images)
+    returned = artifacts / "roundtrip"
+    returned.mkdir(mode=0o700, exist_ok=True)
+    download = transfer(
+        settings, env, "pull", group, [returned / challenge["filename"]]
+    )
+    if (returned / challenge["filename"]).read_bytes() != images[0].read_bytes():
+        raise ValueError("Returned screenshot differs from the original")
+    relative = "remote-workbench/" + group.split("/")[1]
+    prompt = (
+        f"Use native Read to inspect {relative}/visual-review.png, {relative}/change-desktop.png and "
+        f"{relative}/change-mobile.png. Transcribe the complete book title containing digits in the first image. "
+        "Compare the layout and checked book in the other two. Use only those three images."
+    )
+    turn = send(auth, thread["threadId"], prompt)
+    wait_turn(auth, thread["threadId"], turn["runId"])
+    result = summarize(auth, thread["threadId"], turn["runId"])
+    receipt = {
+        "link": thread["link"],
+        "runId": turn["runId"],
+        "upload": upload,
+        "download": download,
+        "expected": challenge["title"],
+        **result,
+    }
+    (artifacts / "t3-vision.json").write_text(
+        json.dumps(receipt, indent=2, ensure_ascii=False)
+    )
+    if challenge["title"] not in result["answer"] or len(result["imageReads"]) != 3:
+        raise ValueError("Cloud image verification failed; see the T3 receipt")
+    print("Verified native image reads and binary round trip.", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "profile", help="a command provider in ~/.config/remote-agent/permissions.toml"
+    )
+    parser.add_argument(
+        "--output", type=Path, help="new directory for the project and proof"
+    )
+    parser.add_argument(
+        "--pair-desktop",
+        action="store_true",
+        help="reopen the T3 desktop pairing prompt",
+    )
+    parser.add_argument(
+        "--thread",
+        help="use a selected existing Claude scratch thread instead of creating one",
+    )
+    args = parser.parse_args()
+    settings = settings_for(args.profile)
+    # Dependencies run on the Mac. App commands run in the dedicated Docker sandbox.
+    if not (demo / "node_modules/playwright-core/package.json").exists():
+        subprocess.run(
+            ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"],
+            cwd=demo,
+            check=True,
+        )
+    host = subprocess.check_output(
+        ["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
+        text=True,
+    ).strip()
+    if not host.startswith("unix:///"):
+        raise ValueError("The test workspace requires a local Docker socket")
+    docker = ["docker", "--host", host]
+    if subprocess.run([*docker, "info"], check=False, capture_output=True).returncode:
+        context = subprocess.check_output(
+            ["docker", "context", "show"], text=True
+        ).strip()
+        if context == "colima":
+            subprocess.run(["colima", "start"], check=True)
+        else:
+            raise ValueError("Start the local Docker engine")
+    image = os.environ.get("WB_TEST_IMAGE", "remote-workbench:dev")
+    if subprocess.run(
+        [*docker, "image", "inspect", image], check=False, capture_output=True
+    ).returncode:
+        subprocess.run(
+            [*docker, "build", "-t", image, str(repo / "container")], check=True
+        )
+    subprocess.run(
+        [
+            "node",
+            "--input-type=module",
+            "-e",
+            "import {chromium} from 'playwright-core'; const b=await chromium.launch({channel:'chrome'}); await b.close()",
+        ],
+        cwd=demo,
+        check=True,
+    )
+    output = (
+        args.output or Path.cwd() / ("reading-room-" + secrets.token_hex(3))
+    ).resolve()
+    output.mkdir(mode=0o700, parents=True, exist_ok=False)
+
+    env = environment(settings)
+    state = Path.home() / "Library/Application Support/remote-agent"
+    stamp = state / ("frontend-desktop-" + env["WB_T3_ID"] + ".requested")
+    desktop = settings.get("desktop_pairing") and (
+        args.pair_desktop or not stamp.exists()
+    )
+    subprocess.run(
+        [
+            repo / "bin/remote-agent",
+            "up",
+            args.profile,
+            *(["--desktop"] if desktop else []),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+    if desktop:
+        stamp.touch(mode=0o600)
+    auth = authenticate(settings, env)
+    if args.thread:
+        thread = read_thread(auth, args.thread)["thread"]
+        if (
+            thread["providerInstanceId"] != "claudeAgent"
+            or thread["model"] != "claude-opus-5-5"
+            or thread["activeRunId"]
+        ):
+            raise ValueError("Choose an idle Claude Opus scratch thread")
+        thread = {
+            k: thread[k]
+            for k in ("threadId", "worktreePath", "link", "model", "projectId")
+        }
+        print(thread["link"], flush=True)
+    else:
+        thread = open_thread(auth)
+    (output / "t3-thread.json").write_text(json.dumps(thread, indent=2))
+    subprocess.run(
+        ["node", str(demo / "mac.mjs"), str(output)],
+        cwd=demo,
+        input=json.dumps(
+            {
+                "credential": control(settings, "pair")["credential"],
+                "thread": thread,
+                "auth": auth,
+            }
+        ),
+        text=True,
+        env=env,
+        check=True,
+    )
+    attach_worktree(output)
+    review_images(settings, env, auth, thread, output)
+    print(f"Verified worktree: {output / 'project'}", flush=True)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        main()
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+        sys.exit(str(error))

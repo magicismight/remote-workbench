@@ -113,8 +113,8 @@ def b64(data):
     return base64.urlsafe_b64encode(data).decode().rstrip("=")
 
 
-def login(base, access):
-    pairing = (
+def login(base, access, pairing=None):
+    pairing = pairing or (
         getpass.getpass("T3 pairing code: ")
         if sys.stdin.isatty()
         else sys.stdin.readline().strip()
