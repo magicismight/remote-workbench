@@ -8,9 +8,10 @@ Run a coding agent on Linux and give it a working copy of a Mac project. The Mac
 | --- | --- |
 | `bin/remote-agent` | Start or reuse a Linux T3 host, verify its identity, and pair it with the Mac. |
 | `bin/workspace-client` | Start a remote thread, interpret a command request from a completed turn, run it against the Mac snapshot, and return the result to that thread. |
+| `bin/workspace-session` | Keep the frontend demo’s native Claude tools connected to one Mac worktree and reconnect to the same T3 environment after transport loss. |
 | `container/` | Build the Linux host with T3, Claude Code, and Codex CLI. Provider credentials come from your deployment. |
 
-A thread started from the T3 desktop app can chat with the remote model. For a thread that also works on Mac files, start it with `workspace-client` and drive it with `wait` and `step`. Each step accepts a single structured request from the selected agent. The agent can run shell commands in the offline checkout. The host shell, source worktree, and Docker socket are outside that container.
+A thread started from the T3 desktop app can chat with the remote model. For the snapshot workflow, start a thread with `workspace-client` and drive it with `wait` and `step`. Each step accepts a single structured request from the selected agent. The agent can run shell commands in the offline checkout. The host shell, source worktree, and Docker socket are outside that container.
 
 ## Quick start
 
@@ -105,6 +106,8 @@ pair = ["/absolute/path/to/adapter", "pair"]
 - `ensure` starts or reuses the target and prints `{"environmentId":"<uuid>"}` from the trusted control plane. The launcher compares it with the public endpoint's Linux identity.
 - `pair` issues a fresh one-time T3 credential on that host and prints `{"credential":"<code>"}` to the caller.
 
+For a renewable idle lease, add an optional `keepalive = ["/absolute/path/to/adapter", "keepalive"]` to the same provider table. The command reads the bound environment UUID from stdin, renews only that live identity, and prints `{"environmentId":"<uuid>","idleUntil":<unix-milliseconds>}`. The timestamp is optional. The connected Mac client calls this about every 30 seconds.
+
 The adapter owns placement, account leases, secret delivery, and shutdown. Preserve the Linux T3 home and workspace across container replacements if devices and conversations need to survive. Keep credentials, pairing links, live profiles, and run receipts outside this repository.
 
 ## Verification
@@ -113,4 +116,4 @@ Run `python3 -m unittest discover -s tests -v`. Set `WORKBENCH_TEST_IMAGE` to a 
 
 ## End-to-end frontend example
 
-Run `./bin/frontend-demo <connection-profile> --output ./reading-room-run` on a Mac. It opens a T3 Code conversation, runs a cloud Claude against the Mac project, tests the initial app and a follow-up change in Chrome, and sends the screenshots to the same conversation for a visual check. Use `./bin/workspace-file` to exchange individual binary files with the Linux workspace. See the [demo setup and artifacts](experiments/frontend-demo/README.md).
+Run `./bin/frontend-demo <connection-profile> --output ./reading-room-run` on a Mac. It opens a T3 Code conversation, runs a cloud Claude against the Mac project, tests the initial app and a follow-up change in Chrome, and sends the screenshots to the same conversation for a visual check. The detached Mac client stays available for follow-up turns. Use `./bin/workspace-session status ./reading-room-run` to check the binding and `./bin/workspace-file` to exchange individual binary files. See the [demo setup and artifacts](experiments/frontend-demo/README.md).

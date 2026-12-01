@@ -9,18 +9,41 @@ async function hook({ input, event, root, cwd, route, request }) {
   const args = input.tool_input;
   if (input.tool_name === "Bash") {
     if (args.run_in_background) throw Error("Use foreground commands for this static project");
+    if (process.env.WB_COOPERATIVE && !(await request({ op: "authorize" })).ok)
+      throw Error("Mac workspace disconnected");
     const id = randomUUID();
     fs.writeFileSync(path.join(root, id + ".command"), args.command.replaceAll(cwd, "/repo"));
     return {
       permissionDecision: "allow",
-      updatedInput: { command: "WB_SESSION=" + root + " node " + route + " shell " + id },
+      updatedInput: {
+        command: "WB_COOPERATIVE=1 WB_SESSION=" + root + " node " + route + " shell " + id,
+      },
     };
   }
   const absolute = path.resolve(cwd, args.file_path);
   const file = path.basename(absolute);
+  const relative = path.relative(cwd, absolute);
+  if (
+    input.tool_name === "Read" &&
+    /^remote-workbench\/[a-z0-9-]+\/(change-desktop|change-mobile|visual-review)\.png$/.test(
+      relative,
+    )
+  ) {
+    if (fs.realpathSync(absolute) !== absolute || !fs.lstatSync(absolute).isFile())
+      throw Error("Invalid review artifact");
+    const { ok } = await request({
+      op: "artifactRead",
+      file,
+      sha256: hash(fs.readFileSync(absolute)),
+    });
+    if (!ok) throw Error("The Mac did not verify this screenshot");
+    return { permissionDecision: "allow", updatedInput: { ...args, file_path: absolute } };
+  }
   if (!files.has(file) || ![cwd, "/repo"].includes(path.dirname(absolute)))
     throw Error("Path outside this project");
   const mirror = path.join(cwd, file);
+  const info = fs.lstatSync(mirror, { throwIfNoEntry: false });
+  if (info && (!info.isFile() || info.nlink !== 1)) throw Error("Unexpected mirror entry");
   const token = hash(String(input.tool_use_id || file)) + ".before";
   if (event === "PreToolUse") {
     const { content } = await request({ op: "read", file });
@@ -43,15 +66,19 @@ async function hook({ input, event, root, cwd, route, request }) {
     before: JSON.parse(fs.readFileSync(path.join(root, token))),
     content: fs.readFileSync(mirror, "utf8"),
   });
+  fs.rmSync(path.join(root, token), { force: true });
   return {};
 }
 
 async function shell({ root, request, id }) {
   try {
     if (!/^[a-f0-9-]{36}$/.test(id)) throw Error("Bad command id");
+    const commandFile = path.join(root, id + ".command");
+    const command = fs.readFileSync(commandFile, "utf8");
+    fs.unlinkSync(commandFile);
     const reply = await request({
       op: "shell",
-      command: fs.readFileSync(path.join(root, id + ".command"), "utf8"),
+      command,
     });
     process.stdout.write(reply.stdout);
     process.stderr.write(reply.stderr);
@@ -87,4 +114,4 @@ async function run({ wire, runClaude, request }) {
   await runClaude(change, "change", session);
   await verify("change", session);
 }
-module.exports = { hook, shell, run };
+module.exports = { files, hook, shell, run };

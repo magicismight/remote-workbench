@@ -7,9 +7,10 @@ import os
 import secrets
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 
-from workbench_connection import control, environment, settings_for, transfer
+from workbench_connection import environment, settings_for, transfer
 from workbench_t3 import (
     authenticate,
     open_thread,
@@ -24,7 +25,7 @@ demo = repo / "experiments/frontend-demo"
 
 
 def attach_worktree(output):
-    # Attach Git only after the cloud session has released the project mount.
+    # Keep Git administration outside the project mounted by app commands.
     project = output / "project"
     admin = output / ".checkout"
     git = ["git", "--git-dir", str(output / "history.git")]
@@ -201,16 +202,33 @@ def main():
             k: thread[k]
             for k in ("threadId", "worktreePath", "link", "model", "projectId")
         }
-        print(thread["link"], flush=True)
     else:
         thread = open_thread(auth)
     (output / "t3-thread.json").write_text(json.dumps(thread, indent=2))
+    session = output / ".session"
+    session.mkdir(mode=0o700)
+    binding = {
+        "owner": str(uuid.uuid4()),
+        "docker": {"host": host, "image": image},
+        "profile": args.profile,
+        "origin": auth["base"],
+        "environmentId": env["WB_T3_ID"],
+        "threadId": thread["threadId"],
+        "workspace": thread["worktreePath"],
+        "project": str(output / "project"),
+    }
+    (session / "binding.json").write_text(json.dumps(binding))
+
+    (output / "project").mkdir(mode=0o700)
+    (output / "artifacts").mkdir(mode=0o700)
+    subprocess.run([repo / "bin/workspace-session", "start", output], check=True)
+    print(thread["link"], flush=True)
     subprocess.run(
         ["node", str(demo / "mac.mjs"), str(output)],
         cwd=demo,
         input=json.dumps(
             {
-                "credential": control(settings, "pair")["credential"],
+                "owner": binding["owner"],
                 "thread": thread,
                 "auth": auth,
             }

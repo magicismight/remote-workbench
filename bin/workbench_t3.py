@@ -54,11 +54,10 @@ def open_thread(auth):
             "runtimeMode": "approval-required",
             "modelSelection": {"instanceId": "claudeAgent", "model": MODEL},
             "clientRequestId": str(uuid.uuid4()),
-            "message": "This is a new Reading Room frontend development and browser verification session. Reply Ready and wait for the first task.",
         },
     )
-    print(thread["link"], flush=True)
-    wait_turn(auth, thread["threadId"], thread["runId"])
+    if thread.get("runId"):
+        wait_turn(auth, thread["threadId"], thread["runId"])
     info = read_thread(auth, thread["threadId"])["thread"]
     if (
         not info.get("worktreePath")

@@ -1,4 +1,4 @@
-import fs from "node:fs";
+import { regular } from "./files.mjs";
 import path from "node:path";
 import http from "node:http";
 import { once } from "node:events";
@@ -10,14 +10,7 @@ export const publicFiles = {
   "/styles.css": "text/css",
   "/app.js": "text/javascript",
 };
-export function regular(root, name) {
-  const file = path.join(root, name);
-  const info = fs.lstatSync(file, { throwIfNoEntry: false });
-  if (!info) return null;
-  if (!info.isFile() || info.nlink !== 1 || info.size > 128 * 1024)
-    throw Error("Unexpected file: " + name);
-  return fs.readFileSync(file, "utf8");
-}
+export { regular } from "./files.mjs";
 export async function serve(root) {
   const server = http.createServer((req, res) => {
     let url = new URL(req.url, "http://localhost").pathname;

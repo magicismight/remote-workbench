@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""Keep one Mac project connected to its bound Linux T3 workspace."""
+
+import argparse
+import fcntl
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from workbench_connection import control, settings_for
+from workbench_t3 import client
+
+script = Path(__file__).resolve()
+live = script.parents[1] / "experiments/frontend-demo/live.mjs"
+
+
+def load(path):
+    return json.loads(path.read_text())
+
+
+def store(path, data):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data))
+    tmp.replace(path)
+
+
+def is_running(lock):
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    fcntl.flock(lock, fcntl.LOCK_UN)
+    return False
+
+
+def status(state, lock):
+    if not is_running(lock):
+        try:
+            last = load(state / "supervisor.json")
+            if last.get("state") == "identity-changed":
+                return last
+        except (FileNotFoundError, ValueError):
+            pass
+        return {"state": "stopped"}
+    if (state / "stop").exists():
+        return {"state": "stopping"}
+    try:
+        connection = load(state / "connection.json")
+        if (
+            connection.get("state") == "online"
+            and 0 <= time.time() * 1000 - connection["updatedAt"] < 15000
+        ):
+            return {"state": "online", "updatedAt": connection["updatedAt"]}
+    except (FileNotFoundError, ValueError, KeyError):
+        pass
+    try:
+        return load(state / "supervisor.json")
+    except FileNotFoundError:
+        return {"state": "connecting"}
+
+
+def supervise(profile, output, state, lock):
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return
+    binding = load(state / "binding.json")
+    if binding["profile"] != profile or binding["project"] != str(
+        (output / "project").resolve(strict=True)
+    ):
+        raise ValueError("Mac profile or project differs from the saved binding")
+    conf = settings_for(profile)
+    base = client["origin"](conf["origin"])
+    if base != client["origin"](binding["origin"]) or binding[
+        "environmentId"
+    ] not in conf.get("allowed_environment_ids", [binding["environmentId"]]):
+        raise ValueError("Connection profile differs from the saved binding")
+    stop = state / "stop"
+    # The caller clears a prior stop before launching; never lose a new stop here.
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stop.touch())
+    env = {**os.environ, "WB_T3_ORIGIN": base, "WB_T3_ID": binding["environmentId"]}
+    backoff = 1
+    while not stop.exists():
+        child = None
+        try:
+            store(state / "supervisor.json", {"state": "connecting"})
+            (state / "connection.json").unlink(missing_ok=True)
+            desc, _ = client["request"](base + "/.well-known/t3/environment")
+            if desc["environmentId"] != binding["environmentId"]:
+                store(state / "supervisor.json", {"state": "identity-changed"})
+                raise SystemExit(
+                    "Linux environment identity changed; the saved binding is offline"
+                )
+            # Re-pair only against this live identity. Provisioning a replacement is a separate action.
+            credential = control(conf, "pair")["credential"]
+            child = subprocess.Popen(
+                ["node", live, output], env=env, stdin=subprocess.PIPE, text=True
+            )
+            child.stdin.write(
+                json.dumps({"credential": credential, "binding": binding})
+            )
+            child.stdin.close()
+            pulse_deadline = time.monotonic() + 120
+            renewal = 0
+            deadline = None
+            while child.poll() is None:
+                if stop.exists():
+                    deadline = deadline or time.monotonic() + 8
+                    if time.monotonic() > deadline:
+                        break
+                try:
+                    fresh = load(state / "connection.json")
+                except (FileNotFoundError, ValueError):
+                    fresh = {}
+                if (
+                    fresh.get("state") == "online"
+                    and 0 <= time.time() * 1000 - fresh["updatedAt"] < 15000
+                ):
+                    pulse_deadline = time.monotonic() + 10
+                    backoff = 1
+                    if (
+                        "keepalive" in conf["provider"]
+                        and time.monotonic() >= renewal
+                        and not stop.exists()
+                    ):
+                        ack = control(conf, "keepalive", binding["environmentId"])
+                        if ack.get("environmentId") != binding["environmentId"]:
+                            raise ValueError("Keepalive identity mismatch")
+                        stamp = {
+                            "environmentId": ack["environmentId"],
+                            "confirmedAt": int(time.time() * 1000),
+                        }
+                        if isinstance(ack.get("idleUntil"), int):
+                            stamp["idleUntil"] = ack["idleUntil"]
+                        store(state / "keepalive.json", stamp)
+                        renewal = time.monotonic() + 30
+                elif time.monotonic() >= pulse_deadline:
+                    raise ConnectionError("Bound workspace heartbeat expired")
+                time.sleep(0.5)
+            if not stop.exists():
+                raise ConnectionError("T3 transport ended")
+        except (
+            OSError,
+            ValueError,
+            RuntimeError,
+            KeyError,
+            subprocess.SubprocessError,
+        ) as error:
+            store(
+                state / "supervisor.json",
+                {"state": "reconnecting", "reason": str(error)[:300]},
+            )
+        finally:
+            if child is not None and child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+            (state / "connection.json").unlink(missing_ok=True)
+        until = time.monotonic() + backoff
+        while not stop.exists() and time.monotonic() < until:
+            time.sleep(0.25)
+        backoff = min(backoff * 2, 30)
+    store(state / "supervisor.json", {"state": "stopped"})
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("action", choices=["start", "status", "stop", "serve"])
+    p.add_argument("output", type=Path)
+    args = p.parse_args()
+    out = args.output.resolve(strict=True)
+    state = out / ".session"
+    binding = load(state / "binding.json")
+    with (state / "lock").open("a") as lock:
+        if args.action == "serve":
+            supervise(binding["profile"], out, state, lock)
+            return
+        if args.action == "status":
+            print(json.dumps(status(state, lock)))
+            return
+        if args.action == "stop":
+            (state / "stop").touch()
+            for _ in range(60):
+                if not is_running(lock):
+                    break
+                time.sleep(0.5)
+            if is_running(lock):
+                raise ValueError("Stop is pending")
+            print("Stopped")
+            return
+        if not is_running(lock):
+            (state / "stop").unlink(missing_ok=True)
+            with (state / "service.log").open("a") as log:
+                subprocess.Popen(
+                    [sys.executable, script, "serve", out],
+                    stdin=subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=log,
+                    start_new_session=True,
+                )
+        for _ in range(120):
+            if status(state, lock)["state"] == "online":
+                print("Mac workspace connected", flush=True)
+                return
+            time.sleep(0.5)
+        raise ValueError(
+            "Workspace is offline; inspect workspace-session status and .session/service.log"
+        )
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        main()
+    except (ValueError, OSError, KeyError, subprocess.SubprocessError) as e:
+        sys.exit(str(e))

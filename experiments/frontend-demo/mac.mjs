@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { execFileSync, spawnSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { runOnLinux } from "../native-tools/transport.mjs";
+import { setTimeout as delay } from "node:timers/promises";
+import frontend from "./frontend.cjs";
+import { files } from "./workspace.mjs";
 import { verifyBrowser, regular } from "./browser.mjs";
 
 process.umask(0o077);
@@ -12,8 +14,8 @@ const out = fs.realpathSync(process.argv[2]);
 const project = path.join(out, "project"),
   artifacts = path.join(out, "artifacts"),
   repo = path.join(out, "history.git");
-fs.mkdirSync(project);
-fs.mkdirSync(artifacts);
+fs.mkdirSync(project, { recursive: true });
+fs.mkdirSync(artifacts, { recursive: true });
 execFileSync("git", ["init", "--bare", "-q", repo]);
 function git(...args) {
   return execFileSync(
@@ -36,100 +38,53 @@ function git(...args) {
     { encoding: "utf8", cwd: project },
   );
 }
-const image = process.env.WB_TEST_IMAGE || "remote-workbench:dev";
-const host = execFileSync(
-  "docker",
-  ["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
-  { encoding: "utf8" },
-).trim();
-assert.match(host, /^unix:\/\/\//);
-const proof = randomUUID(),
-  events = [],
+const events = [],
   ops = [],
   checks = [];
-const hash = (s) => createHash("sha256").update(s).digest("hex");
-const files = new Set(["index.html", "app.js", "styles.css", "package.json", "README.md"]);
-let phase = "init";
-let shellProbe;
+let phase = "probe";
+const state = path.join(out, ".session");
+function connected() {
+  const active = JSON.parse(fs.readFileSync(path.join(state, "connection.json")));
+  assert.ok(
+    active.state === "online" &&
+      active.owner === control.owner &&
+      active.updatedAt <= Date.now() &&
+      Date.now() - active.updatedAt < 15000,
+    "Mac workspace disconnected",
+  );
+  return active;
+}
 function save() {
   const p = path.join(artifacts, "receipt.json");
   fs.writeFileSync(
     p + ".tmp",
     JSON.stringify(
-      { environmentId: process.env.WB_T3_ID, shellProbe, events, ops, checkpoints: checks },
+      { environmentId: process.env.WB_T3_ID, events, ops, checkpoints: checks },
       null,
       2,
     ),
   );
   fs.renameSync(p + ".tmp", p);
 }
-function dispatch(op) {
-  if (op.op === "shell") {
-    assert.ok(typeof op.command === "string" && op.command.length <= 24000);
-    const r = spawnSync(
-      "docker",
-      [
-        "--host",
-        host,
-        "run",
-        "-i",
-        "--rm",
-        "--pull=never",
-        "--network=none",
-        "--read-only",
-        "--cap-drop=ALL",
-        "--security-opt=no-new-privileges",
-        "--pids-limit=128",
-        "--cpus=1",
-        "--memory=384m",
-        "--tmpfs",
-        "/tmp:size=32m",
-        "-u",
-        process.getuid() + ":" + process.getgid(),
-        "--mount",
-        "type=bind,src=" + project + ",dst=/repo",
-        "-w",
-        "/repo",
-        "-e",
-        "HOME=/tmp",
-        "-e",
-        "WB_RUN_PROOF=" + proof,
-        "--entrypoint",
-        "timeout",
-        image,
-        "-k",
-        "2",
-        "30",
-        "bash",
-        "-s",
-      ],
-      { input: op.command, encoding: "utf8", maxBuffer: 1024 * 1024, timeout: 40000 },
-    );
-    if (r.error) throw r.error;
-    return { stdout: r.stdout.slice(-5000), stderr: r.stderr.slice(-2000), code: r.status ?? 1 };
-  }
-  assert.ok(files.has(op.file), "file is not in the demo workspace");
-  const current = regular(project, op.file);
-  if (op.op === "read") return { content: current };
-  assert.equal(op.op, "write");
-  assert.equal(op.before, current === null ? null : hash(current), "concurrent file update");
-  assert.ok(typeof op.content === "string" && Buffer.byteLength(op.content) <= 128 * 1024);
-  const temp = path.join(project, ".wb-" + randomUUID());
-  fs.writeFileSync(temp, op.content, { flag: "wx" });
-  fs.renameSync(temp, path.join(project, op.file));
-  return { saved: true };
-}
 
 async function checkpoint(stage) {
   assert.equal(stage, checks.length ? "change" : "init");
   assert.ok(checks.length < 2);
   for (const name of ["index.html", "styles.css", "app.js", "package.json"])
-    assert.ok(regular(project, name));
-  const results = await verifyBrowser(project, artifacts, stage);
+    if (!regular(project, name)) return { failure: "Missing project file: " + name };
+  let results;
+  try {
+    results = await verifyBrowser(project, artifacts, stage);
+  } catch (error) {
+    if (error.name === "TimeoutError" || error.code === "ERR_ASSERTION")
+      return { failure: error.message.slice(0, 1600) };
+    throw error;
+  }
   for (const name of fs.readdirSync(project)) {
     assert.ok(files.has(name), "Unexpected project file: " + name);
     regular(project, name);
   }
+  connected();
   git("add", "--", ...fs.readdirSync(project));
   git(
     "commit",
@@ -150,83 +105,70 @@ async function checkpoint(stage) {
 
 console.log("Project and evidence:", out);
 const control = JSON.parse(fs.readFileSync(0, "utf8"));
-const probe = dispatch({
-  op: "shell",
-  command: 'printf "%s" "$WB_RUN_PROOF"; printf stderr >&2; exit 17',
-});
-assert.deepEqual(probe, { stdout: proof, stderr: "stderr", code: 17 });
-shellProbe = { expected: proof, ...probe };
-save();
-await runOnLinux({
-  originUrl: process.env.WB_T3_ORIGIN,
-  environmentId: process.env.WB_T3_ID,
-  credential: control.credential,
-  sources: {
-    "cloud.cjs": new URL("../native-tools/cloud.cjs", import.meta.url),
-    "frontend.cjs": new URL("./frontend.cjs", import.meta.url),
-    ...(control.thread ? { "thread.cjs": new URL("./thread.cjs", import.meta.url) } : {}),
-  },
-  deadlineMs: 1000000,
-  async handle(e) {
-    if (e.phase) phase = e.phase;
-    if (!e.request) {
-      events.push(e);
-      save();
-      if (e.tool || e.finished) console.log(phase, e.tool || e.finished);
-      return;
-    }
-    const op = e.request;
-    if (op.op === "binding")
-      return { workspace: control.thread.worktreePath, threadId: control.thread.threadId };
-    if (op.op === "turn" || op.op === "state") {
-      try {
-        const script = fileURLToPath(new URL("../../bin/workbench_t3.py", import.meta.url));
-        const result = execFileSync("python3", [script], {
-          encoding: "utf8",
-          timeout: 30000,
-          input: JSON.stringify({ ...op, auth: control.auth, threadId: control.thread.threadId }),
-        });
-        return JSON.parse(result);
-      } catch {
-        return { error: "T3 thread operation failed" };
-      }
-    }
-    if (op.op === "verifyRoute") {
-      return ops.some((o) => o.phase === "probe" && o.op === "shell" && o.stdout?.trim() === proof)
-        ? { verified: true }
-        : { error: "This T3 provider did not run the Mac workspace hook" };
-    }
-    if (op.op === "checkpoint") {
-      try {
-        return await checkpoint(op.stage);
-      } catch (error) {
-        const failure = error.message.slice(0, 1600);
-        ops.push({ phase, op: "browser-check", error: failure });
-        save();
-        console.error(phase, failure);
-        return { failure };
-      }
-    }
-    let response;
-    try {
-      response = dispatch(op);
-    } catch (err) {
-      response = { error: err.message };
-    }
-    ops.push({
-      phase,
-      op: op.op,
-      file: op.file,
-      command: op.command,
-      code: response.code,
-      stdout: response.stdout,
-      stderr: response.stderr,
-      error: response.error,
+const api = fileURLToPath(new URL("../../bin/workbench_t3.py", import.meta.url));
+const audit = path.join(state, "capture");
+const transcript = path.join(state, "demo-ops.jsonl");
+function call(data) {
+  return JSON.parse(
+    execFileSync("python3", [api], {
+      input: JSON.stringify({ ...data, auth: control.auth, threadId: control.thread.threadId }),
+      encoding: "utf8",
+      timeout: 30000,
+    }),
+  );
+}
+function wire(e) {
+  phase = e.phase;
+  events.push(e);
+  fs.writeFileSync(audit, phase);
+  save();
+}
+async function runTurn(prompt, stage) {
+  connected();
+  const { runId } = call({ op: "turn", prompt, id: randomUUID(), fresh: stage === "probe" });
+  const deadline = Date.now() + 390000;
+  while (Date.now() < deadline) {
+    await delay(2200);
+    connected();
+    const reply = call({ op: "state", runId });
+    if (["starting", "queued", "preparing", "running", "waiting"].includes(reply.status)) continue;
+    assert.equal(reply.status, "completed");
+    wire({
+      phase: stage,
+      threadId: control.thread.threadId,
+      runId,
+      finished: "success",
+      answer: reply.answer,
+      tools: reply.tools,
+      models: [reply.model],
     });
-    save();
-    return response;
-  },
-});
+    return control.thread.threadId;
+  }
+  throw Error("T3 development turn timed out");
+}
+try {
+  const proof = connected().proof;
+  const prompt = "Run printenv WB_RUN_PROOF using Bash and report its exact output.";
+  wire({ phase: "probe", prompt });
+  await runTurn(prompt, "probe");
+  assert.ok(events.at(-1).answer.includes(proof), "The bound Mac did not answer the probe");
+  await frontend.run({
+    wire,
+    runClaude: runTurn,
+    request: async (op) => {
+      assert.equal(op.op, "checkpoint");
+      connected();
+      return await checkpoint(op.stage);
+    },
+  });
+} finally {
+  fs.rmSync(audit, { force: true });
+  if (fs.existsSync(transcript)) {
+    for (const line of fs.readFileSync(transcript, "utf8").split("\n").filter(Boolean))
+      ops.push(JSON.parse(line));
+  }
+  save();
+}
 assert.equal(checks.length, 2);
 const turns = events.filter((e) => e.finished);
 assert.ok(turns.length >= 2);

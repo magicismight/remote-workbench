@@ -22,11 +22,18 @@ def settings_for(name):
     return settings
 
 
-def control(settings, action):
+def control(settings, action, value=None):
     argv = settings["provider"][action]
     if not isinstance(argv, list) or not argv or not Path(argv[0]).is_absolute():
         raise ValueError("Invalid provider command")
-    return json.loads(subprocess.check_output(argv, text=True))
+    return json.loads(
+        subprocess.check_output(
+            argv,
+            text=True,
+            input=value,
+            timeout=15 if action in {"pair", "keepalive"} else None,
+        )
+    )
 
 
 def environment(settings):

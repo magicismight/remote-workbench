@@ -1,4 +1,4 @@
-/* Disposable Claude hook experiment. Only the two fixture files and one test are supported. */
+/* Linux peer for the native-tool fixture, bound frontend demo and file transfer. */
 "use strict";
 const fs = require("node:fs");
 const path = require("node:path");
@@ -36,15 +36,25 @@ async function request(operation) {
   const id = randomUUID();
   jsonFile(path.join(root, "io", id + ".req"), operation);
   const receipt = path.join(root, "io", id + ".res");
-  for (let n = 0; n < (frontend || filePeer ? 1200 : 200); n++) {
+  const attempts = process.env.WB_COOPERATIVE
+    ? operation.op === "shell"
+      ? 490
+      : 70
+    : frontend || filePeer
+      ? 1200
+      : 200;
+  for (let n = 0; n < attempts; n++) {
     if (fs.existsSync(receipt)) {
       const response = JSON.parse(fs.readFileSync(receipt));
+      fs.rmSync(path.join(root, "io", id + ".req"), { force: true });
+      fs.rmSync(receipt, { force: true });
       if (response.error) throw Error(response.error);
       return response;
     }
     await delay(100);
   }
-  throw Error("Workspace transport timed out");
+  fs.rmSync(path.join(root, "io", id + ".req"), { force: true });
+  throw Error("Mac workspace disconnected: request timed out");
 }
 
 async function hook() {
@@ -192,6 +202,7 @@ async function run() {
   });
   const sent = new Set();
   const tick = setInterval(() => {
+    for (const file of sent) if (!fs.existsSync(path.join(io, file))) sent.delete(file);
     for (const file of fs.readdirSync(io).filter((x) => x.endsWith(".req") && !sent.has(x))) {
       sent.add(file);
       wire({ id: file.slice(0, -4), request: JSON.parse(fs.readFileSync(path.join(io, file))) });
